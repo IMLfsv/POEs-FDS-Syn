@@ -1,0 +1,8 @@
+torch>=2.4
+torchvision>=0.19
+numpy>=1.24,<2
+pandas>=2,<3
+Pillow>=10
+scipy>=1.11,<1.15
+scikit-learn>=1.5,<1.8
+matplotlib>=3.8
