@@ -2,7 +2,6 @@
 /weights/
 /upstream/
 /seed*/
-/sync*_analysis/
 *.pth
 *.pt
 *.log

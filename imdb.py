@@ -1,20 +1,20 @@
-"""IMDB-WIKI-DIR regression with a ResNet-50 trunk and the upstream POE head/loss."""
-
-import hashlib, sys
+import hashlib
+import sys
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from PIL import Image
 import torch
 import torch.nn as nn
-from torchvision import transforms as T, models
+from PIL import Image
+from torchvision import models, transforms as T
 
 upstream = Path(__file__).resolve().parent / "upstream"
-if not (upstream / "poe/vgg.py").is_file():
+if not (upstream / "poe/vgg.py").is_file() or not (upstream / "fds.py").is_file():
     raise RuntimeError("Run python fetch_upstream.py first.")
 sys.path.insert(0, str(upstream))
+
 from poe.vgg import VGG
-from poe.probordiloss import ProbOrdiLoss
 
 
 class IMDBWiki(torch.utils.data.Dataset):
@@ -40,7 +40,6 @@ class IMDBWiki(torch.utils.data.Dataset):
 
 
 class ResNetPOE(VGG):
-    # Inherit upstream stochastic forward and initialization, without allocating VGG.
     def __init__(self, weights):
         nn.Module.__init__(self)
         self.classifier = nn.Sequential(
@@ -70,7 +69,7 @@ def evaluate(model, loader, counts):
     model.eval()
     frames = []
     for x, y in loader:
-        logits, mu, lv = model(x.cuda(), max_t=50, use_sto=True)
+        logits, mu, _ = model(x.cuda(), max_t=50, use_sto=True)
         pred = model.final(mu).flatten()
         frames.append(
             pd.DataFrame(

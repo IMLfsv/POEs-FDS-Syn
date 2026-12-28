@@ -1,17 +1,24 @@
-"""POEs + FDS-Syn for IMDB-WIKI-DIR. Run fetch_upstream.py before use."""
-
-import os, time, json, random
+import argparse
+import json
+import os
+import random
+import time
 from pathlib import Path
-import numpy as np, pandas as pd, torch
+
+import numpy as np
+import pandas as pd
+import torch
 from torch.utils.data import DataLoader
 
-here = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("IMDB_DATA", here / "data")).expanduser()
-WEIGHTS = Path(
-    os.environ.get("RESNET50_WEIGHTS", here / "weights/resnet50-0676ba61.pth")
-).expanduser()
-from imdb import IMDBWiki, ResNetPOE, ProbOrdiLoss, evaluate
+from imdb import IMDBWiki, ResNetPOE, evaluate
 from fds import FDS
+from poe.probordiloss import ProbOrdiLoss
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("IMDB_DATA", ROOT / "data")).expanduser()
+WEIGHTS = Path(
+    os.environ.get("RESNET50_WEIGHTS", ROOT / "weights/resnet50-0676ba61.pth")
+).expanduser()
 
 
 class SampleFDS:
@@ -47,8 +54,6 @@ class SampleFDS:
         return (z - self.mean[b]) * self.factor[b] + self.smooth[b]
 
     def distribution(self, m, lv, y):
-        # The same positive scale a used on the pre-dropout samples.
-        # Transform the log VARIANCE, not log standard deviation.
         if not self.model.training or self.epoch < 1:
             return m, lv
         assert m.shape == lv.shape == (len(y), 4096)
@@ -59,8 +64,6 @@ class SampleFDS:
     @torch.no_grad()
     def freeze(self):
         f = self.fds
-        # Snapshot immediately after updating statistics. Avoid references to
-        # running buffers that the original class mutates on later epochs.
         f._update_last_epoch_stats()
         self.mean = f.running_mean.detach().clone()
         self.smooth = f.smoothed_mean_last_epoch.detach().clone()
@@ -96,7 +99,6 @@ class SampleFDS:
         before = self.calls
         for x, y in loader:
             _, m, lv = self.model(x.cuda(non_blocking=True), use_sto=False)
-            # One independent Eq.10 draw per distinct image for Eq.2-3.
             eps = torch.randn(m.shape, device=m.device, generator=gen)
             buf[j : j + len(y)] = m + eps * (0.5 * lv).exp()
             ys[j : j + len(y)] = y
@@ -120,7 +122,6 @@ class SampleFDS:
         assert summary["mean_abs_offset"] > 0 and summary["min_count"] > 0
         with (folder / "stats.jsonl").open("a") as fp:
             print(json.dumps(summary), file=fp)
-        print("STATS", summary, flush=True)
 
 
 def validate():
@@ -177,30 +178,70 @@ def validate():
     for term in terms[1:3]:
         grads = torch.autograd.grad(term, (mu, lv), retain_graph=True)
         assert all(torch.isfinite(t).all() and t.abs().sum() > 0 for t in grads)
-    print(
-        "same-noise error",
-        float((left - right).abs().max().detach()),
-        "raw vs sync",
-        torch.stack(raw).detach().tolist(),
-        torch.stack(terms).detach().tolist(),
-    )
     model.eval()
     assert (
         f.distribution(mu, lv, None)[0] is mu and f.distribution(mu, lv, None)[1] is lv
     )
     model.train()
     terms[-1].backward()
-    for layer in [model.features.conv1, model.emd[0], model.var[0], model.final]:
-        assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.norm() > 0
-    print(
-        "PASS synced Gaussian, auxiliary gradients, official FDS equivalence, gradient, EMA, tail clipping, inference and POEs losses",
-        flush=True,
-    )
+    check_gradients(model)
+    print("OK")
+
+
+def check_gradients(model):
+    for layer in (model.features.conv1, model.emd[0], model.var[0], model.final):
+        grad = layer.weight.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.norm() > 0
+
+
+def train_epoch(model, train, adapter, criterion, opt, epoch, out):
+    model.train()
+    before = adapter.calls
+    sums = np.zeros(4)
+    for step, (x, y) in enumerate(train):
+        opt.zero_grad(set_to_none=True)
+        labels = y.cuda(non_blocking=True)
+        adapter.y = labels
+        logits, m, lv = model(x.cuda(non_blocking=True), max_t=50, use_sto=True)
+        assert logits.shape == (50, len(y), 1)
+        mh, lh = adapter.distribution(m, lv, labels)
+        terms = criterion(logits, mh, lh, labels)
+        if step == 0:
+            with torch.no_grad():
+                raw = criterion(logits, m, lv, labels)
+                assert torch.equal(raw[0], terms[0])
+                if epoch == 1:
+                    assert torch.equal(torch.stack(raw), torch.stack(terms))
+                else:
+                    assert not torch.equal(raw[1], terms[1])
+                audit = dict(
+                    epoch=epoch,
+                    delta_mu=float((mh - m).abs().mean()),
+                    delta_logvar=float((lh - lv).abs().mean()),
+                    original_aux=torch.stack(raw).tolist(),
+                    synchronized=torch.stack(terms).tolist(),
+                )
+                with (out / "audit.jsonl").open("a") as af:
+                    print(json.dumps(audit), file=af)
+        vals = torch.stack(terms).detach().cpu().numpy()
+        if not np.isfinite(vals).all():
+            raise FloatingPointError((epoch, step, vals))
+        terms[-1].backward()
+        if step == 0:
+            check_gradients(model)
+        opt.step()
+        sums += len(y) * vals
+        if step % 100 == 0 or step == len(train) - 1:
+            print(f"epoch {epoch} [{step + 1}/{len(train)}] loss {vals[-1]:.4f}", flush=True)
+    assert adapter.aux_calls == adapter.calls
+    assert adapter.calls - before == (len(train) if epoch >= 2 else 0)
+    adapter.y = None
+    return (sums / len(train.dataset)).tolist()
 
 
 def run(seed):
     start = time.time()
-    out = here / f"seed{seed}"
+    out = ROOT / f"seed{seed}"
     out.mkdir(exist_ok=True)
     import fcntl
 
@@ -208,18 +249,16 @@ def run(seed):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if (out / "result.json").exists():
         return
-    weights = WEIGHTS
-    dr = DATA
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    df = pd.read_csv(dr / "imdb_wiki.csv")
+    df = pd.read_csv(DATA / "imdb_wiki.csv")
     assert df.split.value_counts().to_dict() == dict(
         train=191509, val=11022, test=11022
     )
     assert df.path.is_unique
     ds = {
-        s: IMDBWiki(dr, df[df.split == s], s == "train")
+        s: IMDBWiki(DATA, df[df.split == s], s == "train")
         for s in ["train", "val", "test"]
     }
     sampler = torch.utils.data.DistributedSampler(
@@ -233,7 +272,7 @@ def run(seed):
         pin_memory=True,
         persistent_workers=True,
     )
-    clean = IMDBWiki(dr, df[df.split == "train"], False)
+    clean = IMDBWiki(DATA, df[df.split == "train"], False)
     stats_loader = DataLoader(
         clean,
         batch_size=128,
@@ -246,7 +285,7 @@ def run(seed):
         s: DataLoader(ds[s], batch_size=64, num_workers=3) for s in ["val", "test"]
     }
     counts = df[df.split == "train"].age.value_counts()
-    model = ResNetPOE(weights).cuda()
+    model = ResNetPOE(WEIGHTS).cuda()
     torch.manual_seed(seed + 1)
     adapter = SampleFDS(model)
     criterion = ProbOrdiLoss("JDistance", 1e-4, 1e-4, 5, "reg")
@@ -256,7 +295,7 @@ def run(seed):
         seed=seed,
         epochs=50,
         batch=32,
-        weights=str(weights),
+        weights=str(WEIGHTS),
         target="sampled_z_and_ORD_VIB",
         ordinal=0.0001,
         vib=0.0001,
@@ -275,7 +314,6 @@ def run(seed):
         momentum=0.9,
     )
     (out / "args.json").write_text(json.dumps(cfg, indent=2))
-    print(cfg, flush=True)
     best = float("inf")
     begin = 1
     if (out / "resume.pt").is_file():
@@ -296,80 +334,18 @@ def run(seed):
     for e in range(begin, 51):
         assert adapter.epoch == e - 1
         sampler.set_epoch(e - 1)
-        model.train()
-        before = adapter.calls
-        sums = np.zeros(4)
         t = time.time()
-        for step, (x, y) in enumerate(train):
-            opt.zero_grad(set_to_none=True)
-            labels = y.cuda(non_blocking=True)
-            adapter.y = labels
-            logits, m, lv = model(x.cuda(non_blocking=True), max_t=50, use_sto=True)
-            assert logits.shape == (50, len(y), 1)
-            mh, lh = adapter.distribution(m, lv, labels)
-            terms = criterion(logits, mh, lh, labels)
-            if step == 0:
-                with torch.no_grad():
-                    raw = criterion(logits, m, lv, labels)
-                    assert torch.equal(raw[0], terms[0])
-                    if e == 1:
-                        assert torch.equal(torch.stack(raw), torch.stack(terms))
-                    else:
-                        assert not torch.equal(raw[1], terms[1])
-                    audit = dict(
-                        epoch=e,
-                        delta_mu=float((mh - m).abs().mean()),
-                        delta_logvar=float((lh - lv).abs().mean()),
-                        original_aux=torch.stack(raw).tolist(),
-                        synchronized=torch.stack(terms).tolist(),
-                    )
-                    print("AUX", audit, flush=True)
-                    with (out / "audit.jsonl").open("a") as af:
-                        print(json.dumps(audit), file=af)
-            vals = torch.stack(terms).detach().cpu().numpy()
-            if not np.isfinite(vals).all():
-                raise FloatingPointError((e, step, vals))
-            terms[-1].backward()
-            if step == 0:
-                for layer in [
-                    model.features.conv1,
-                    model.emd[0],
-                    model.var[0],
-                    model.final,
-                ]:
-                    assert (
-                        torch.isfinite(layer.weight.grad).all()
-                        and layer.weight.grad.norm() > 0
-                    )
-            opt.step()
-            sums += len(y) * vals
-            if step % 100 == 0 or step == len(train) - 1:
-                print(
-                    "train",
-                    e,
-                    step,
-                    len(train),
-                    "secs",
-                    round(time.time() - t, 2),
-                    "FDS",
-                    adapter.calls - before,
-                    "losses",
-                    vals.tolist(),
-                    flush=True,
-                )
-        assert adapter.aux_calls == adapter.calls
-        assert adapter.calls - before == (len(train) if e >= 2 else 0)
-        adapter.y = None
+        losses = train_epoch(model, train, adapter, criterion, opt, e, out)
         tab, val = evaluate(model, loaders["val"], counts)
         assert np.isfinite(val["mae"])
         row = dict(
             epoch=e,
             lr=opt.param_groups[0]["lr"],
-            losses=(sums / len(train.dataset)).tolist(),
+            losses=losses,
             val=val,
             seconds=time.time() - t,
         )
-        print(json.dumps(row), flush=True)
+        print(f"epoch {e} val MAE {val['mae']:.4f}", flush=True)
         if val["mae"] < best:
             best = float(val["mae"])
             torch.save(dict(model=model.state_dict(), epoch=e), out / "best.tmp")
@@ -410,8 +386,7 @@ def run(seed):
 
 
 def evaluate_best(seed):
-    """Evaluate any saved best checkpoint without marking a run complete."""
-    folder = here / f"seed{seed}"
+    folder = ROOT / f"seed{seed}"
     state = torch.load(folder / "best.pt", map_location="cpu", weights_only=True)
     model = ResNetPOE(None)
     model.load_state_dict(state["model"])
@@ -434,9 +409,7 @@ def evaluate_best(seed):
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="POEs + FDS-Syn on IMDB-WIKI-DIR")
     parser.add_argument("action", choices=["check", "train", "evaluate"])
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
